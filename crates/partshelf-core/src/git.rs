@@ -218,6 +218,61 @@ pub struct FileInfo {
     pub created_by: String,
 }
 
+/// A file checked out on the server (a Git LFS lock): only its owner saves
+/// new versions of it until it is checked in again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lock {
+    pub id: String,
+    pub path: String,
+    /// The server account that holds it.
+    pub owner: String,
+    /// `2026-12-17 14:35` (UTC)
+    pub since: String,
+}
+
+/// Reads the locks `git lfs locks --json` and `git lfs lock --json` print: a
+/// list, or a single lock.
+pub fn parse_locks(json: &str) -> Result<Vec<Lock>> {
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        #[serde(default)]
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Raw {
+        #[serde(default)]
+        id: String,
+        path: String,
+        #[serde(default)]
+        owner: Option<Owner>,
+        #[serde(default)]
+        locked_at: String,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Shape {
+        Many(Vec<Raw>),
+        One(Raw),
+    }
+    let json = json.trim();
+    if json.is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw = match serde_json::from_str::<Shape>(json).context("read the server's check-outs")? {
+        Shape::Many(list) => list,
+        Shape::One(one) => vec![one],
+    };
+    Ok(raw
+        .into_iter()
+        .map(|r| Lock {
+            id: r.id,
+            path: r.path,
+            owner: r.owner.map(|o| o.name).unwrap_or_default(),
+            since: r.locked_at.chars().take(16).collect::<String>().replace('T', " "),
+        })
+        .collect())
+}
+
 /// A file that was deleted and can be brought back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deleted {
@@ -826,6 +881,102 @@ impl Repo {
         self.save(Some(&[path.to_string()]), &comment)
     }
 
+    /// Bytes the downloaded large files take in the project's Git folder:
+    /// the current versions that were opened, and older ones.
+    pub fn lfs_storage(&self) -> u64 {
+        dir_size(&self.path.join(".git").join("lfs").join("objects"))
+    }
+
+    /// Removes the downloaded copies of old versions of large files that the
+    /// server keeps, and returns the bytes freed. Current versions and
+    /// anything not sent to the server yet stay.
+    pub fn prune(&self) -> Result<u64> {
+        let before = self.lfs_storage();
+        let mut args = vec![
+            "-c",
+            "lfs.fetchrecentrefsdays=0",
+            "-c",
+            "lfs.fetchrecentcommitsdays=0",
+            "-c",
+            "lfs.fetchrecentremoterefs=false",
+            "-c",
+            "lfs.pruneoffsetdays=0",
+            "lfs",
+            "prune",
+        ];
+        // Ask an HTTP server whether it really has each copy before deleting it.
+        if self.remote_url().is_some_and(|url| url.starts_with("http")) {
+            args.push("--verify-remote");
+        }
+        self.git(args)?;
+        Ok(before.saturating_sub(self.lfs_storage()))
+    }
+
+    /// Makes a large file "only on the server" again: the folder keeps a small
+    /// placeholder and the downloaded copy is deleted. Only for a file with no
+    /// unsaved changes whose version has reached the server. Returns the bytes freed.
+    pub fn free_up(&self, path: &str) -> Result<u64> {
+        let attr = self.git(["check-attr", "filter", "--", path])?;
+        if !attr.trim_end().ends_with(": lfs") {
+            bail!("{path} is kept in full in every copy of the project; only large files can stay on the server");
+        }
+        if self.changes()?.contains_key(path) {
+            bail!("{path} has changes that are not saved as a version yet");
+        }
+        if self.unsent() != Some(0) {
+            bail!("send this project's versions to the server first (Sync)");
+        }
+        let pointer = run_bytes(Some(&self.path), &self.env, ["cat-file", "blob", &format!(":{path}")])?;
+        let text = String::from_utf8_lossy(&pointer);
+        let oid = text
+            .lines()
+            .find_map(|line| line.strip_prefix("oid sha256:"))
+            .map(str::trim)
+            .filter(|oid| oid.len() == 64 && oid.chars().all(|c| c.is_ascii_hexdigit()))
+            .ok_or_else(|| anyhow!("{path} is not stored as a large file"))?;
+        let file = self.abs(path);
+        make_writable(&file);
+        std::fs::write(&file, &pointer).with_context(|| format!("write {}", file.display()))?;
+        // Staging the placeholder stages the same pointer as before: no change,
+        // and Git stops thinking the file was edited.
+        self.git(["add", "--", path])?;
+        let object = self.path.join(".git").join("lfs").join("objects").join(&oid[..2]).join(&oid[2..4]).join(oid);
+        let freed = std::fs::metadata(&object).map(|m| m.len()).unwrap_or(0);
+        if object.exists() {
+            std::fs::remove_file(&object).with_context(|| format!("remove {}", object.display()))?;
+        }
+        Ok(freed)
+    }
+
+    /// The files checked out on the server. Empty for a project without a server.
+    pub fn locks(&self) -> Result<Vec<Lock>> {
+        // Only an HTTP server keeps check-outs; a remote folder has none.
+        if !self.remote_url().is_some_and(|url| url.starts_with("http")) {
+            return Ok(Vec::new());
+        }
+        parse_locks(&self.git(["lfs", "locks", "--json"])?)
+    }
+
+    /// Checks a file out: from now on only this account saves new versions of it.
+    pub fn lock(&self, path: &str) -> Result<Lock> {
+        if !self.remote_url().is_some_and(|url| url.starts_with("http")) {
+            bail!("check-out needs a server: this project is not on one");
+        }
+        let out = self.git(["lfs", "lock", "--json", "--", path])?;
+        parse_locks(&out)?.into_iter().next().ok_or_else(|| anyhow!("the server did not confirm the check-out"))
+    }
+
+    /// Checks a file in again. `force` also ends someone else's check-out,
+    /// where the server allows it (an administrator of the project).
+    pub fn unlock(&self, path: &str, force: bool) -> Result<()> {
+        if force {
+            self.git(["lfs", "unlock", "--force", "--", path])?;
+        } else {
+            self.git(["lfs", "unlock", "--", path])?;
+        }
+        Ok(())
+    }
+
     /// Files deleted in earlier versions that are not in the project now,
     /// newest first. Folder placeholders are left out.
     pub fn deleted(&self) -> Result<Vec<Deleted>> {
@@ -946,6 +1097,39 @@ fn pointer_size(file: &Path, len: u64) -> Option<u64> {
 /// Splits a project path into its folder and its name.
 fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// Bytes of all files under `dir`; 0 when it does not exist.
+pub fn dir_size(dir: &Path) -> u64 {
+    let Ok(items) = std::fs::read_dir(dir) else { return 0 };
+    items
+        .flatten()
+        .map(|item| match item.file_type() {
+            Ok(kind) if kind.is_dir() => dir_size(&item.path()),
+            Ok(kind) if kind.is_file() => item.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Deletes a folder with everything in it, read-only files included.
+pub fn remove_tree(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    fn unlock(dir: &Path) {
+        if let Ok(items) = std::fs::read_dir(dir) {
+            for item in items.flatten() {
+                let path = item.path();
+                make_writable(&path);
+                if path.is_dir() {
+                    unlock(&path);
+                }
+            }
+        }
+    }
+    unlock(dir);
+    std::fs::remove_dir_all(dir).with_context(|| format!("remove {}", dir.display()))
 }
 
 pub fn make_read_only(file: &Path) {

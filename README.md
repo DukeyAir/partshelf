@@ -38,6 +38,12 @@ Status: prototype.
   versions, who changed and created it when.
 - **Background sync**: the open project is compared with the server every
   minute.
+- **Check out and check in**: a checked-out file (padlock: green for yours,
+  red for someone else's) can be saved, moved or deleted only by the person
+  who checked it out.
+- **Clean up**: removes downloaded copies of old versions from this computer.
+  **Free up space** on a file deletes its downloaded copy; it stays on the
+  server and comes back when you open it.
 - Works without a server too; projects then live on this computer only.
 
 ## Requirements
@@ -61,7 +67,7 @@ Open **Settings** and fill in:
 |---|---|
 | Server address | For example `https://git.example.org` |
 | Owner | User or organisation that owns the projects. Empty: you |
-| API token | A Forgejo access token with the `repository` and `user` scopes, both read and write (creating a repository needs `user` write). Alternatively set the `PARTSHELF_TOKEN` environment variable |
+| API token | A Forgejo access token with the `repository` and `user` scopes, both read and write (creating a repository needs `user` write). Kept in the system's keyring (Secret Service, Keychain or Credential Manager) when there is one. Alternatively set the `PARTSHELF_TOKEN` environment variable |
 | Transfer | HTTPS with the token (default) or SSH with your own key |
 | Projects folder | Where the local copies live |
 | CAD program | Opens `.sc`, `.scprt`, `.scasm`, `.step`, `.stp`. Empty: the system's default program |
@@ -70,7 +76,8 @@ Open **Settings** and fill in:
 
 The settings are stored in `config.toml` in the user's configuration folder
 (`~/.config/partshelf` on Linux), readable by the owner only. Set
-`PARTSHELF_HOME` to use another folder.
+`PARTSHELF_HOME` to use another folder. The token is in that file only when
+no keyring is found; `PARTSHELF_NO_KEYRING` turns the keyring off.
 
 ### Which repositories are projects
 
@@ -105,6 +112,9 @@ or edit `.gitattributes` in an existing one. Everything else, such as native
 | Deleted files | `git log --diff-filter=D`; bringing one back writes its content from the version before the delete and commits it |
 | Sync | `git fetch` + fast-forward + `git push` |
 | Preview | `cache/thumbnail.png` of a `.sc`, `Metadata/*.png` of a 3MF, otherwise `solidcraft-cli snapshot`; only for downloaded files |
+| Check out / Check in | `git lfs lock` / `git lfs unlock`; the padlocks come from `git lfs locks` |
+| Clean up | `git lfs prune` (with `--verify-remote` on an HTTP server) and the read-only copies of old versions removed |
+| Free up space | The LFS pointer written back over the file, its local object deleted, once the version is on the server |
 | Background check | Every 60 s: `git fetch`; new versions are fast-forwarded when the folder has no unsaved changes, otherwise only shown; unsent versions are pushed |
 
 Because the projects are plain repositories, any other Git client keeps working
@@ -117,7 +127,7 @@ on them.
 | `crates/partshelf-core` | Everything without a window: settings, the Git and LFS layer (runs the `git` program), the Forgejo client, previews |
 | `crates/partshelf-egui` | The browser as an egui widget, `Browser::show(ui)` |
 | `src/main.rs` | The standalone program: the widget in a window |
-| `crates/partshelf-core/tests/git_flow.rs` | End-to-end test of the Git layer against a local LFS remote |
+| `crates/partshelf-core/tests` | End-to-end tests of the Git layer against a local LFS remote, and of the settings |
 
 Partshelf uses the same egui version as SolidCraft (0.37), so the widget can be
 drawn in one of SolidCraft's panels as well.
@@ -146,10 +156,11 @@ cargo test --workspace
 
 ## Not in the prototype yet
 
-- File locks (`git lfs lock`) as check-out
 - Merging when two computers changed the same project at once (the sync
   stops and says so)
-- Removing old versions to free space
+- Removing old versions from the server. Every version stays there; an
+  administrator can delete LFS objects on the repository's LFS settings page
+  in Forgejo.
 
 ## License
 

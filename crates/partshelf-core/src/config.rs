@@ -97,23 +97,50 @@ impl Config {
             .unwrap_or_default()
     }
 
+    /// Writes the settings. A token goes into the system's keyring (Secret
+    /// Service, Keychain, Credential Manager) when there is one, and only
+    /// then into the file, which only its owner can read.
     pub fn save(&self) -> Result<()> {
         let file = Self::file();
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
-        let text = toml::to_string_pretty(self).context("encode the settings")?;
-        std::fs::write(&file, text).with_context(|| format!("write {}", file.display()))?;
-        restrict_to_owner(&file);
+        let mut on_disk = self.clone();
+        let token = self.token.trim();
+        if !token.is_empty() && self.has_server() && keyring::store(&self.base_url(), token).is_ok() {
+            on_disk.token.clear();
+        }
+        let text = toml::to_string_pretty(&on_disk).context("encode the settings")?;
+        write_private(&file, &text).with_context(|| format!("write {}", file.display()))?;
         Ok(())
     }
 
-    /// The token from the settings, or from `PARTSHELF_TOKEN`.
+    /// The token: from the settings, else from the system's keyring, else
+    /// from `PARTSHELF_TOKEN`.
     pub fn effective_token(&self) -> String {
         if !self.token.trim().is_empty() {
             return self.token.trim().to_string();
         }
+        if self.has_server()
+            && let Some(token) = keyring::load(&self.base_url())
+        {
+            return token;
+        }
         std::env::var("PARTSHELF_TOKEN").unwrap_or_default().trim().to_string()
+    }
+
+    /// Whether a token for this server is kept in the system's keyring.
+    pub fn token_in_keyring(&self) -> bool {
+        self.has_server() && keyring::load(&self.base_url()).is_some()
+    }
+
+    /// Removes this server's token from the keyring and the settings.
+    pub fn forget_token(&mut self) -> Result<()> {
+        self.token.clear();
+        if self.has_server() {
+            keyring::remove(&self.base_url())?;
+        }
+        self.save()
     }
 
     /// The server address without a trailing slash.
@@ -126,12 +153,83 @@ impl Config {
     }
 }
 
-/// The settings file can hold a token, so only its owner may read it.
+/// The settings file can hold a token, so only its owner may read it, from
+/// the moment it is created.
 #[cfg(unix)]
-fn restrict_to_owner(file: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+fn write_private(file: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file)?;
+    out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    out.write_all(text.as_bytes())
 }
 
 #[cfg(not(unix))]
-fn restrict_to_owner(_file: &std::path::Path) {}
+fn write_private(file: &std::path::Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(file, text)
+}
+
+/// The tokens in the system's keyring, one per server address. Set
+/// `PARTSHELF_NO_KEYRING` to leave the keyring alone (tests do).
+mod keyring {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use anyhow::Result;
+
+    const SERVICE: &str = "partshelf";
+
+    /// Looked-up tokens, so every Git call does not ask the keyring again.
+    static CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+
+    fn off() -> bool {
+        std::env::var_os("PARTSHELF_NO_KEYRING").is_some()
+    }
+
+    fn entry(server: &str) -> Result<keyring::Entry> {
+        Ok(keyring::Entry::new(SERVICE, server)?)
+    }
+
+    fn remember(server: &str, token: Option<String>) {
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.get_or_insert_with(HashMap::new).insert(server.to_string(), token);
+        }
+    }
+
+    pub fn load(server: &str) -> Option<String> {
+        if off() {
+            return None;
+        }
+        if let Ok(cache) = CACHE.lock()
+            && let Some(known) = cache.as_ref().and_then(|c| c.get(server))
+        {
+            return known.clone();
+        }
+        let token = entry(server).ok().and_then(|e| e.get_password().ok()).filter(|t| !t.trim().is_empty());
+        remember(server, token.clone());
+        token
+    }
+
+    pub fn store(server: &str, token: &str) -> Result<()> {
+        if off() {
+            anyhow::bail!("the keyring is turned off");
+        }
+        entry(server)?.set_password(token)?;
+        remember(server, Some(token.to_string()));
+        Ok(())
+    }
+
+    /// Removes the server's token. Without a keyring there is none to remove.
+    pub fn remove(server: &str) -> Result<()> {
+        remember(server, None);
+        if off() {
+            return Ok(());
+        }
+        match entry(server).map(|e| e.delete_credential()) {
+            Ok(Err(keyring::Error::NoEntry | keyring::Error::PlatformFailure(_) | keyring::Error::NoStorageAccess(_)))
+            | Ok(Ok(()))
+            | Err(_) => Ok(()),
+            Ok(Err(error)) => Err(error.into()),
+        }
+    }
+}

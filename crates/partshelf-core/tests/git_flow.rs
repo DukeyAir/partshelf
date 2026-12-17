@@ -281,3 +281,64 @@ fn history_info_copies_batches_and_new_versions() {
     a.delete_many(&["bin".to_string(), "bin2".to_string()]).unwrap();
     assert_eq!(a.deleted().unwrap().len(), 4);
 }
+
+#[test]
+fn check_outs_are_read_from_git_lfs() {
+    use partshelf_core::git::parse_locks;
+    let list = r#"[{"id":"7","path":"parts/housing.stl","owner":{"name":"daniel"},"locked_at":"2026-12-17T14:35:12Z"}]"#;
+    let locks = parse_locks(list).unwrap();
+    assert_eq!(locks.len(), 1);
+    assert_eq!(locks[0].path, "parts/housing.stl");
+    assert_eq!(locks[0].owner, "daniel");
+    assert_eq!(locks[0].since, "2026-12-17 14:35");
+    let one = r#"{"id":"8","path":"lid.sc","owner":{"name":"anna"},"locked_at":"2026-12-18T09:00:00Z"}"#;
+    assert_eq!(parse_locks(one).unwrap()[0].owner, "anna");
+    assert!(parse_locks("").unwrap().is_empty());
+    assert!(parse_locks("[]").unwrap().is_empty());
+    assert!(parse_locks("not json").is_err());
+
+    // A project only on this computer has none, and cannot check out.
+    let tmp = tempfile::tempdir().unwrap();
+    let a = Repo::init(&tmp.path().join("a"), &["stl".to_string()], env(tmp.path())).unwrap();
+    assert!(a.locks().unwrap().is_empty());
+    assert!(a.lock("x.stl").is_err());
+}
+
+#[test]
+fn downloaded_copies_can_be_freed_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = env(tmp.path());
+    let server = tmp.path().join("server.git");
+    assert!(std::process::Command::new("git").args(["init", "--bare", "-b", "main"]).arg(&server).output().unwrap().status.success());
+    let url = format!("file://{}", server.display());
+
+    let a = Repo::init(&tmp.path().join("a"), &["stl".to_string()], env.clone()).unwrap();
+    a.set_remote(&url).unwrap();
+    fs::write(a.abs("part.stl"), mesh(1)).unwrap();
+    fs::write(a.abs("notes.txt"), "kept in full").unwrap();
+    assert!(a.save(None, "First").unwrap());
+    fs::write(a.abs("part.stl"), mesh(2)).unwrap();
+    assert!(a.save(None, "Second").unwrap());
+    a.send().unwrap();
+
+    // Old versions' copies go; the current one stays.
+    assert!(a.lfs_storage() > 0);
+    let freed = a.prune().unwrap();
+    assert!(freed > 0, "nothing pruned");
+    assert_eq!(fs::read(a.abs("part.stl")).unwrap(), mesh(2));
+
+    // The current one can go too, and comes back when it is opened.
+    let freed = a.free_up("part.stl").unwrap();
+    assert!(freed > 0);
+    assert_eq!(a.lfs_storage(), 0);
+    let entry = a.list_dir("").unwrap().into_iter().find(|e| e.name == "part.stl").unwrap();
+    assert!(entry.on_server_only);
+    assert!(a.changes().unwrap().is_empty());
+    a.fetch_file("part.stl").unwrap();
+    assert_eq!(fs::read(a.abs("part.stl")).unwrap(), mesh(2));
+
+    // Not for files kept in full, nor for unsaved changes.
+    assert!(a.free_up("notes.txt").is_err());
+    fs::write(a.abs("part.stl"), mesh(3)).unwrap();
+    assert!(a.free_up("part.stl").is_err());
+}

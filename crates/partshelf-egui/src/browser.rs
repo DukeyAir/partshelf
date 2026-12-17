@@ -18,7 +18,7 @@ use egui::{
 
 use partshelf_core::config::Config;
 use partshelf_core::forgejo::{Client, RemoteProject};
-use partshelf_core::git::{self, Change, Deleted, Entry, FileInfo, GitEnv, Incoming, Repo, Version};
+use partshelf_core::git::{self, Change, Deleted, Entry, FileInfo, GitEnv, Incoming, Lock, Repo, Version};
 use partshelf_core::human_size;
 use partshelf_core::thumbs::{self, Picture};
 
@@ -44,6 +44,9 @@ enum Msg {
     Done(Result<String>),
     /// A project was created or fetched: open it.
     ProjectReady(Result<String>),
+    /// The server's check-outs of the open project. Not counted as busy when
+    /// it comes from the background check.
+    Locks { project: String, result: Result<Vec<Lock>>, counted: bool, note: Option<String> },
     /// A file is ready to be opened by the host program.
     OpenInHost(Result<PathBuf>),
     /// The background check against the server finished. Not counted as busy.
@@ -117,6 +120,13 @@ pub struct Browser {
     sort_descending: bool,
     /// Items marked with Copy, waiting for Paste.
     clipboard: Vec<String>,
+    /// The server's check-outs (Git LFS locks) by path.
+    locks: HashMap<String, Lock>,
+    /// Asking before ending someone else's check-out.
+    confirm_force_unlock: Option<Lock>,
+    /// Clean up window: bytes of downloaded large files and of read-only
+    /// copies of old versions, measured when it opened.
+    cleanup: Option<(u64, u64)>,
     versions_for: String,
     versions: Vec<Version>,
     comment: String,
@@ -187,6 +197,9 @@ impl Browser {
             sort: Sort::Name,
             sort_descending: false,
             clipboard: Vec::new(),
+            locks: HashMap::new(),
+            confirm_force_unlock: None,
+            cleanup: None,
             versions_for: String::new(),
             versions: Vec::new(),
             comment: String::new(),
@@ -249,7 +262,7 @@ impl Browser {
 
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
-            if !matches!(msg, Msg::Checked { .. } | Msg::Thumb { .. }) {
+            if !matches!(msg, Msg::Checked { .. } | Msg::Thumb { .. } | Msg::Locks { counted: false, .. }) {
                 self.busy = self.busy.saturating_sub(1);
             }
             match msg {
@@ -285,6 +298,25 @@ impl Browser {
                     self.reload(ctx);
                     if self.deleted_open {
                         self.load_deleted(ctx);
+                    }
+                }
+                Msg::Locks { project, result, counted: _, note } => {
+                    if self.project.as_deref() != Some(project.as_str()) {
+                        continue;
+                    }
+                    match result {
+                        Ok(locks) => {
+                            self.locks = locks.into_iter().map(|lock| (lock.path.clone(), lock)).collect();
+                            if let Some(note) = note {
+                                self.say(note);
+                            }
+                        }
+                        // The background check stays quiet; a check-out the user asked for says why it failed.
+                        Err(error) => {
+                            if note.is_some() {
+                                self.fail(error);
+                            }
+                        }
                     }
                 }
                 Msg::OpenInHost(result) => match result {
@@ -378,11 +410,12 @@ impl Browser {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = {
+            let (result, locks) = {
                 let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                repo.check_server()
+                (repo.check_server(), repo.locks())
             };
-            let _ = tx.send(Msg::Checked { project, result });
+            let _ = tx.send(Msg::Checked { project: project.clone(), result });
+            let _ = tx.send(Msg::Locks { project, result: locks, counted: false, note: None });
             ctx.request_repaint();
         });
     }
@@ -450,6 +483,7 @@ impl Browser {
         self.search.clear();
         self.found = None;
         self.clipboard.clear();
+        self.locks.clear();
         self.versions.clear();
         self.changes.clear();
         self.info.clear();
@@ -619,7 +653,69 @@ impl Browser {
     }
 
     /// Saves a version of some files (`None`: of every change) and sends it.
+    /// Whether files with this name go through Git LFS in new projects.
+    fn is_large_file(&self, name: &str) -> bool {
+        let extension = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+        self.config.lfs_extensions.iter().any(|e| e.eq_ignore_ascii_case(&extension))
+    }
+
+    /// How a tile shows the file's check-out: `Some(true)` mine, `Some(false)` someone else's.
+    fn lock_state(&self, path: &str) -> Option<bool> {
+        self.lock_of(path).map(|lock| self.is_mine(lock))
+    }
+
+    /// The check-out of a file, if it has one.
+    fn lock_of(&self, path: &str) -> Option<&Lock> {
+        self.locks.get(path)
+    }
+
+    /// Whether this account holds the check-out.
+    fn is_mine(&self, lock: &Lock) -> bool {
+        !self.login.is_empty() && lock.owner.eq_ignore_ascii_case(&self.login)
+    }
+
+    /// Refuses a change to items someone else has checked out, with a message
+    /// that names who. Items inside a folder count for the folder.
+    fn blocked(&mut self, paths: &[String]) -> bool {
+        let other = self
+            .locks
+            .values()
+            .find(|lock| {
+                !self.is_mine(lock)
+                    && paths.iter().any(|path| lock.path == *path || lock.path.starts_with(&format!("{path}/")))
+            })
+            .cloned();
+        if let Some(lock) = other {
+            self.fail(anyhow!("{} is checked out by {} since {}", lock.path, lock.owner, lock.since));
+            return true;
+        }
+        false
+    }
+
+    /// Checks a file out on the server, so only this account saves it.
+    fn check_out(&mut self, ctx: &egui::Context, path: String) {
+        let project = self.project.clone().unwrap_or_default();
+        self.say(format!("Checking out {path}…"));
+        self.spawn_git(ctx, move |repo| {
+            let result = repo.lock(&path).and_then(|_| repo.locks());
+            Msg::Locks { project, result, counted: true, note: Some(format!("Checked out {path}")) }
+        });
+    }
+
+    /// Checks a file in again. `force` ends someone else's check-out.
+    fn check_in(&mut self, ctx: &egui::Context, path: String, force: bool) {
+        let project = self.project.clone().unwrap_or_default();
+        self.spawn_git(ctx, move |repo| {
+            let result = repo.unlock(&path, force).and_then(|_| repo.locks());
+            Msg::Locks { project, result, counted: true, note: Some(format!("Checked in {path}")) }
+        });
+    }
+
     fn save(&mut self, ctx: &egui::Context, paths: Option<Vec<String>>) {
+        let touched: Vec<String> = paths.clone().unwrap_or_else(|| self.changes.keys().cloned().collect());
+        if self.blocked(&touched) {
+            return;
+        }
         let comment = std::mem::take(&mut self.comment);
         self.spawn_git(ctx, move |repo| {
             Msg::Done((|| {
@@ -685,6 +781,9 @@ impl Browser {
 
     /// Renames or moves a file or folder and selects it at its new place.
     fn rename_to(&mut self, ctx: &egui::Context, from: String, to: String) {
+        if self.blocked(std::slice::from_ref(&from)) {
+            return;
+        }
         if let Err(error) = check_name(to.rsplit('/').next().unwrap_or(&to)) {
             self.fail(error);
             return;
@@ -742,6 +841,9 @@ impl Browser {
 
     /// Moves items into a folder (`""`: the top one) as one version.
     fn move_into(&mut self, ctx: &egui::Context, paths: Vec<String>, folder: String) {
+        if self.blocked(&paths) {
+            return;
+        }
         let moves: Vec<(String, String)> = paths
             .into_iter()
             .filter(|path| *path != folder)
@@ -818,6 +920,9 @@ impl Browser {
 
     /// Asks for a file and makes it the next version of `path`.
     fn upload_version(&mut self, ctx: &egui::Context, path: String) {
+        if self.blocked(std::slice::from_ref(&path)) {
+            return;
+        }
         let Some(source) = rfd::FileDialog::new().set_title(format!("New version of {path}")).pick_file() else {
             return;
         };
@@ -937,6 +1042,10 @@ impl Browser {
             self.open_deleted(ctx);
             ui.close();
         }
+        if ui.button("Clean up…").on_hover_text("Free the room old versions take on this computer").clicked() {
+            self.open_cleanup();
+            ui.close();
+        }
         if ui.button("Show in file manager").clicked() {
             let dir = self.dir.clone();
             self.show_in_file_manager(&dir);
@@ -967,6 +1076,18 @@ impl Browser {
             if !entry.is_dir && ui.button("Upload new version…").clicked() {
                 ui.close();
                 self.upload_version(ctx, entry.path.clone());
+            }
+            if !entry.is_dir && self.config.has_server() {
+                self.check_out_buttons(ui, ctx, entry, true);
+            }
+            if !entry.is_dir
+                && !entry.on_server_only
+                && self.is_large_file(&entry.name)
+                && self.change_of(entry).is_none()
+                && ui.button("Free up space").on_hover_text("Delete the copy on this computer; it stays on the server").clicked()
+            {
+                self.free_up(ctx, entry.path.clone());
+                ui.close();
             }
             ui.separator();
             if ui.button("Rename…").clicked() {
@@ -1000,6 +1121,73 @@ impl Browser {
         }
     }
 
+    /// Check out, Check in, or End check-out, in a menu (`menu`) or the details.
+    fn check_out_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, entry: &Entry, menu: bool) {
+        let clicked = match self.lock_of(&entry.path).cloned() {
+            None => {
+                let clicked = ui.button("Check out").on_hover_text("Only you can save new versions until you check it in").clicked();
+                if clicked {
+                    self.check_out(ctx, entry.path.clone());
+                }
+                clicked
+            }
+            Some(lock) if self.is_mine(&lock) => {
+                let clicked = ui.button("Check in").on_hover_text("Others can save new versions again").clicked();
+                if clicked {
+                    self.check_in(ctx, entry.path.clone(), false);
+                }
+                clicked
+            }
+            Some(lock) => {
+                let clicked = ui
+                    .button("End check-out…")
+                    .on_hover_text(format!("Checked out by {} since {}", lock.owner, lock.since))
+                    .clicked();
+                if clicked {
+                    self.confirm_force_unlock = Some(lock);
+                }
+                clicked
+            }
+        };
+        if clicked && menu {
+            ui.close();
+        }
+    }
+
+    /// The folder of the read-only copies of old versions of the open project.
+    fn version_copies(&self) -> Option<PathBuf> {
+        self.project.as_ref().map(|project| Config::cache_dir().join(project))
+    }
+
+    fn open_cleanup(&mut self) {
+        let Some(repo) = self.repo() else { return };
+        let copies = self.version_copies().map(|dir| git::dir_size(&dir)).unwrap_or(0);
+        self.cleanup = Some((repo.lfs_storage(), copies));
+    }
+
+    /// Removes downloaded copies of old versions and the read-only copies.
+    fn clean_up(&mut self, ctx: &egui::Context) {
+        let copies = self.version_copies();
+        self.say("Cleaning up…");
+        self.spawn_git(ctx, move |repo| {
+            Msg::Done((|| {
+                let mut freed = repo.prune()?;
+                if let Some(dir) = copies {
+                    freed += git::dir_size(&dir);
+                    git::remove_tree(&dir)?;
+                }
+                Ok(format!("Freed {} on this computer", human_size(freed)))
+            })())
+        });
+    }
+
+    /// Deletes the downloaded copy of a large file; it stays on the server.
+    fn free_up(&mut self, ctx: &egui::Context, path: String) {
+        self.spawn_git(ctx, move |repo| {
+            Msg::Done(repo.free_up(&path).map(|freed| format!("Freed {} ({path} stays on the server)", human_size(freed))))
+        });
+    }
+
     fn load_deleted(&mut self, ctx: &egui::Context) {
         let project = self.project.clone().unwrap_or_default();
         self.deleted = None;
@@ -1014,6 +1202,9 @@ impl Browser {
     }
 
     fn delete(&mut self, ctx: &egui::Context, paths: Vec<String>) {
+        if self.blocked(&paths) {
+            return;
+        }
         self.selected = None;
         self.picked.clear();
         self.versions.clear();
@@ -1052,6 +1243,9 @@ impl Browser {
     }
 
     fn restore_version(&mut self, ctx: &egui::Context, version: &Version, path: String) {
+        if self.blocked(std::slice::from_ref(&path)) {
+            return;
+        }
         let version = version.clone();
         self.spawn_git(ctx, move |repo| {
             Msg::Done((|| {
@@ -1117,6 +1311,9 @@ impl Browser {
     fn apply_settings(&mut self, ctx: &egui::Context) {
         self.config = self.settings.clone();
         match self.config.save() {
+            Ok(()) if !self.config.token.trim().is_empty() && !self.config.token_in_keyring() => {
+                self.say("Settings saved. No system keyring was found, so the token is in the settings file, readable only by you.")
+            }
             Ok(()) => self.say("Settings saved"),
             Err(error) => self.fail(error),
         }
@@ -1448,6 +1645,9 @@ impl Browser {
             if !entry.is_dir && ui.button("Upload new version…").clicked() {
                 self.upload_version(&ctx, entry.path.clone());
             }
+            if !entry.is_dir && self.config.has_server() {
+                self.check_out_buttons(ui, &ctx, &entry, false);
+            }
             if ui.button("Rename…").clicked() {
                 self.ask_rename(&entry);
             }
@@ -1496,6 +1696,10 @@ impl Browser {
                     (None, _) => "saved",
                 };
                 line(ui, "State", state.to_string());
+                if let Some(lock) = self.lock_of(&entry.path) {
+                    let who = if self.is_mine(lock) { "you".to_string() } else { lock.owner.clone() };
+                    line(ui, "Checked out", format!("by {who} since {}", lock.since));
+                }
                 if info.versions > 0 {
                     line(ui, "Versions", info.versions.to_string());
                     line(ui, "Modified", format!("{} · {}", info.date, info.author));
@@ -1707,7 +1911,8 @@ impl Browser {
                     let picked = self.picked.contains(&entry.path);
                     let info = self.info.get(&entry.path).cloned().unwrap_or_default();
                     let thumb = self.thumb_of(entry);
-                    let response = row(ui, entry, picked, &info, self.change_of(entry), thumb.as_ref(), searching);
+                    let lock = self.lock_state(&entry.path);
+                    let response = row(ui, entry, picked, &info, self.change_of(entry), thumb.as_ref(), searching, lock);
                     self.handle_item(&ctx, entry, &response, &shown);
                 }
             });
@@ -1719,7 +1924,8 @@ impl Browser {
                         let picked = self.picked.contains(&entry.path);
                         let versions = self.info.get(&entry.path).map(|i| i.versions).unwrap_or(0);
                         let thumb = self.thumb_of(entry);
-                        let response = tile(ui, entry, picked, versions, self.change_of(entry), thumb.as_ref());
+                        let lock = self.lock_state(&entry.path);
+                        let response = tile(ui, entry, picked, versions, self.change_of(entry), thumb.as_ref(), lock);
                         let response = if searching { response.on_hover_text(&entry.path) } else { response };
                         self.handle_item(&ctx, entry, &response, &shown);
                     }
@@ -1741,7 +1947,26 @@ impl Browser {
                     ui.add(egui::TextEdit::singleline(&mut self.settings.owner).hint_text("user or organisation; empty: you").desired_width(320.0));
                     ui.end_row();
                     ui.label("API token");
-                    ui.add(egui::TextEdit::singleline(&mut self.settings.token).password(true).hint_text("or set PARTSHELF_TOKEN").desired_width(320.0));
+                    let kept = self.settings.has_server() && self.settings.token_in_keyring();
+                    ui.vertical(|ui| {
+                        let hint = if kept { "kept in the system keyring" } else { "or set PARTSHELF_TOKEN" };
+                        ui.add(egui::TextEdit::singleline(&mut self.settings.token).password(true).hint_text(hint).desired_width(320.0));
+                        if kept {
+                            ui.horizontal(|ui| {
+                                ui.weak("A new token here replaces the kept one.");
+                                if ui.small_button("Forget token").clicked() {
+                                    // The saved settings, not the edits in this window, are written.
+                                    match self.config.forget_token() {
+                                        Ok(()) => {
+                                            self.settings.token.clear();
+                                            self.say("The token was removed from the keyring");
+                                        }
+                                        Err(error) => self.fail(error),
+                                    }
+                                }
+                            });
+                        }
+                    });
                     ui.end_row();
                     ui.label("Transfer");
                     ui.checkbox(&mut self.settings.use_ssh, "Use SSH instead of HTTPS with the token");
@@ -1892,6 +2117,54 @@ impl Browser {
                 self.move_to = Some((paths, folders, chosen));
             } else {
                 self.move_to = None;
+            }
+        }
+
+        if let Some((lfs, copies)) = self.cleanup {
+            let mut open = true;
+            let mut go = false;
+            egui::Window::new("Clean up").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                egui::Grid::new("cleanup").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                    ui.label("Downloaded large files");
+                    ui.label(human_size(lfs));
+                    ui.end_row();
+                    ui.label("Read-only copies of old versions");
+                    ui.label(human_size(copies));
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                ui.weak("Clean up removes the downloaded copies of old versions that the server keeps.");
+                ui.weak("Current files stay. To free one of them too, right-click it and choose Free up space.");
+                ui.weak("The server keeps every version; this changes nothing there.");
+                ui.add_space(6.0);
+                if ui.button("Clean up").clicked() {
+                    go = true;
+                }
+            });
+            if go {
+                self.cleanup = None;
+                self.clean_up(ctx);
+            } else if !open {
+                self.cleanup = None;
+            }
+        }
+
+        if let Some(lock) = self.confirm_force_unlock.clone() {
+            let mut open = true;
+            let mut end = false;
+            egui::Window::new("End check-out").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label(format!("{} is checked out by {} since {}.", lock.path, lock.owner, lock.since));
+                ui.weak("Ending it lets others save new versions. Work they have not saved yet may then clash with theirs.");
+                ui.add_space(6.0);
+                if ui.button("End check-out").clicked() {
+                    end = true;
+                }
+            });
+            if end {
+                self.confirm_force_unlock = None;
+                self.check_in(ctx, lock.path, true);
+            } else if !open {
+                self.confirm_force_unlock = None;
             }
         }
 
@@ -2060,6 +2333,7 @@ fn tile(
     versions: u32,
     change: Option<Change>,
     thumb: Option<&egui::TextureHandle>,
+    lock: Option<bool>,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(TILE, Sense::click_and_drag());
     if !ui.is_rect_visible(rect) {
@@ -2088,7 +2362,7 @@ fn tile(
     // block, plus a download arrow, so it stands apart in any theme.
     let label_color = if let Some(texture) = thumb {
         // The preview on a neutral card, with the kind in a corner.
-        painter.rect_filled(preview, CornerRadius::same(6), visuals.extreme_bg_color);
+        painter.rect_filled(preview, CornerRadius::same(6), visuals.widgets.inactive.weak_bg_fill);
         let [w, h] = texture.size_vec2().into();
         let scale = ((preview.width() - 6.0) / w).min((preview.height() - 6.0) / h);
         let picture = egui::Rect::from_center_size(preview.center(), Vec2::new(w, h) * scale);
@@ -2130,6 +2404,12 @@ fn tile(
         );
     }
 
+    // Check-out, bottom right of the picture.
+    if let Some(mine) = lock {
+        let center = preview.right_bottom() + Vec2::new(-14.0, -14.0);
+        painter.circle_filled(center, 11.0, Color32::from_black_alpha(160));
+        paint_padlock(&painter, center, lock_color(mine));
+    }
     // Version badge, top right.
     if versions > 0 && !entry.is_dir {
         let text = format!("v{versions}");
@@ -2268,6 +2548,7 @@ fn list_header(ui: &mut egui::Ui, sort: Sort, descending: bool, with_folder: boo
 }
 
 /// Draws one row of the list view and returns its response.
+#[allow(clippy::too_many_arguments)]
 fn row(
     ui: &mut egui::Ui,
     entry: &Entry,
@@ -2276,6 +2557,7 @@ fn row(
     change: Option<Change>,
     thumb: Option<&egui::TextureHandle>,
     with_folder: bool,
+    lock: Option<bool>,
 ) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::click_and_drag());
@@ -2333,7 +2615,13 @@ fn row(
             color,
         );
     };
-    text(cols.name, entry.name.clone(), !entry.on_server_only);
+    let name_area = if let Some(mine) = lock {
+        paint_padlock(&painter, egui::pos2(cols.name.left() + 6.0, cols.name.center().y), lock_color(mine));
+        egui::Rect::from_min_max(egui::pos2(cols.name.left() + 18.0, cols.name.top()), cols.name.max)
+    } else {
+        cols.name
+    };
+    text(name_area, entry.name.clone(), !entry.on_server_only);
     if let Some(folder) = cols.folder {
         let location = entry.path.rsplit_once('/').map(|(dir, _)| dir.to_string()).unwrap_or_else(|| "/".into());
         text(folder, location, false);
@@ -2348,4 +2636,17 @@ fn row(
         text(cols.size, size, false);
     }
     response
+}
+
+/// Green for my own check-out, red for someone else's.
+fn lock_color(mine: bool) -> Color32 {
+    if mine { Color32::from_rgb(110, 200, 110) } else { Color32::from_rgb(235, 100, 100) }
+}
+
+/// A small padlock centred on `center`.
+fn paint_padlock(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let shackle = egui::Rect::from_center_size(center + Vec2::new(0.0, -3.0), Vec2::new(7.0, 8.0));
+    painter.rect_stroke(shackle, CornerRadius::same(3), Stroke::new(1.6, color), StrokeKind::Middle);
+    let body = egui::Rect::from_center_size(center + Vec2::new(0.0, 2.5), Vec2::new(11.0, 8.0));
+    painter.rect_filled(body, CornerRadius::same(2), color);
 }

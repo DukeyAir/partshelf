@@ -3,7 +3,7 @@ members = ["crates/partshelf-core", "crates/partshelf-egui"]
 resolver = "3"
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/DukeyAir/partshelf"
@@ -18,6 +18,8 @@ dirs = "7"
 egui = { version = "0.37", default-features = false }
 eframe = { version = "0.37", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
+# The token in the system's keyring: Secret Service (pure Rust, no libdbus), Keychain, Credential Manager.
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 open = "5"
 # A range, so a host on rfd 0.17 (SolidCraft) builds one copy of it.
 rfd = ">=0.17, <0.19"
@@ -27,8 +29,8 @@ tempfile = "3"
 toml = "1"
 ureq = { version = "2", features = ["json"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
-partshelf-core = { path = "crates/partshelf-core", version = "0.4.1" }
-partshelf-egui = { path = "crates/partshelf-egui", version = "0.4.1" }
+partshelf-core = { path = "crates/partshelf-core", version = "0.5.0" }
+partshelf-egui = { path = "crates/partshelf-egui", version = "0.5.0" }
 
 [package]
 name = "partshelf"
