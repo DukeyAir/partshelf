@@ -2416,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "partshelf"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "eframe",
  "partshelf-egui",
@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "partshelf-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "partshelf-egui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "egui",

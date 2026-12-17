@@ -1358,6 +1358,51 @@ impl Browser {
         }
     }
 
+    /// Tells the browser that the host saved `file`. When the file is in one
+    /// of the projects and the setting is on, its new content becomes a
+    /// version, commented "Saved in `host`", and is sent to the server. An
+    /// unchanged file gives no version.
+    pub fn host_saved(&mut self, ctx: &egui::Context, file: &std::path::Path, host: &str) {
+        if self.project.is_some() {
+            self.reload(ctx);
+        }
+        if !self.config.version_on_host_save {
+            return;
+        }
+        let Some((project, rel)) = self.locate(file) else { return };
+        // Check-outs are known for the open project.
+        if self.project.as_deref() == Some(project.as_str()) && self.blocked(std::slice::from_ref(&rel)) {
+            return;
+        }
+        let repo = Repo::open(self.config.workspace.join(&project), GitEnv::from_config(&self.config, &self.login));
+        let comment = format!("Saved in {host}");
+        let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+        let lock = self.git_lock.clone();
+        self.spawn(ctx, move || {
+            let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            Msg::Done((|| {
+                if !repo.save(Some(std::slice::from_ref(&rel)), &comment)? {
+                    return Ok(format!("{name} is unchanged: no new version"));
+                }
+                Ok(send_note(&repo, &format!("Saved a new version of {name}")))
+            })())
+        });
+    }
+
+    /// The project and the path inside it of a file in the projects folder.
+    fn locate(&self, file: &std::path::Path) -> Option<(String, String)> {
+        let workspace = self.config.workspace.canonicalize().ok()?;
+        let file = file.canonicalize().ok()?;
+        let inside = file.strip_prefix(&workspace).ok()?;
+        let mut parts = inside.components().map(|c| c.as_os_str().to_string_lossy().to_string());
+        let project = parts.next()?;
+        let rel: Vec<String> = parts.collect();
+        if rel.is_empty() || !workspace.join(&project).join(".git").exists() {
+            return None;
+        }
+        Some((project, rel.join("/")))
+    }
+
     /// The project folder the browser has open, if any.
     pub fn project_folder(&self) -> Option<PathBuf> {
         self.repo().map(|repo| repo.path)
@@ -2007,9 +2052,12 @@ impl Browser {
                     ui.label("Author e-mail");
                     ui.add(egui::TextEdit::singleline(&mut self.settings.author_email).hint_text("empty: Git's own setting").desired_width(320.0));
                     ui.end_row();
+                    ui.label("In SolidCraft");
+                    ui.checkbox(&mut self.settings.version_on_host_save, "Every save of a changed file is a new version");
+                    ui.end_row();
                 });
                 ui.add_space(6.0);
-                ui.weak("The token is stored in the settings file on this computer, readable by you only.");
+                ui.weak("The token is kept in the system keyring, or in the settings file (readable by you only) when there is none.");
                 ui.add_space(6.0);
                 if ui.button("Save settings").clicked() {
                     apply = true;

@@ -3,7 +3,7 @@ members = ["crates/partshelf-core", "crates/partshelf-egui"]
 resolver = "3"
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/DukeyAir/partshelf"
@@ -29,8 +29,8 @@ tempfile = "3"
 toml = "1"
 ureq = { version = "2", features = ["json"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
-partshelf-core = { path = "crates/partshelf-core", version = "0.5.0" }
-partshelf-egui = { path = "crates/partshelf-egui", version = "0.5.0" }
+partshelf-core = { path = "crates/partshelf-core", version = "0.6.0" }
+partshelf-egui = { path = "crates/partshelf-egui", version = "0.6.0" }
 
 [package]
 name = "partshelf"

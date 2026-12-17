@@ -38,6 +38,9 @@ pub struct Config {
     pub list_view: bool,
     /// Whether the Partshelf panel of a host program (SolidCraft) is open.
     pub host_panel_open: bool,
+    /// Save a version, and send it, whenever the host program (SolidCraft)
+    /// saves a file of a project, if the file changed.
+    pub version_on_host_save: bool,
 }
 
 impl Default for Config {
@@ -59,6 +62,7 @@ impl Default for Config {
             lfs_extensions: DEFAULT_LFS_EXTENSIONS.iter().map(|e| e.to_string()).collect(),
             list_view: false,
             host_panel_open: true,
+            version_on_host_save: true,
         }
     }
 }

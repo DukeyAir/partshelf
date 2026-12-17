@@ -72,6 +72,7 @@ Open **Settings** and fill in:
 | Projects folder | Where the local copies live |
 | CAD program | Opens `.sc`, `.scprt`, `.scasm`, `.step`, `.stp`. Empty: the system's default program |
 | SolidCraft CLI | `solidcraft-cli`, which draws the previews of STL, STEP, OBJ and glTF files. Empty: `solidcraft-cli` on the `PATH` |
+| In SolidCraft | Every save of a changed file in SolidCraft is a new version, commented "Saved in SolidCraft" (on by default) |
 | Author name / e-mail | Written into versions. Empty: Git's own settings |
 
 The settings are stored in `config.toml` in the user's configuration folder
@@ -136,7 +137,8 @@ drawn in one of SolidCraft's panels as well.
 
 A [SolidCraft fork](https://github.com/DukeyAir/solidcraft/tree/partshelf)
 shows the browser as a panel next to the design, and as **Projects** on the
-start page. Designs opened there open in SolidCraft.
+start page. Designs opened there open in SolidCraft, and every save of a
+changed file in SolidCraft becomes a new version (Settings, "In SolidCraft").
 
 ![Partshelf as a panel in SolidCraft](docs/solidcraft-panel.png)
 
@@ -149,6 +151,8 @@ let mut browser = partshelf_egui::Browser::new(ctx);
 browser.set_open_in_host(true); // designs and meshes are handed to the host
 // every frame, inside a panel:
 browser.show(ui);
+// after the host saved a file: a new version, if it changed
+browser.host_saved(ctx, &path, "My CAD");
 for file in browser.take_opened() {
     // open `file` in the host
 }
