@@ -23,6 +23,8 @@ use partshelf_core::human_size;
 use partshelf_core::thumbs::{self, Picture};
 
 const TILE: Vec2 = Vec2::new(150.0, 158.0);
+/// Narrower than this, the browser shows one column instead of three.
+const COMPACT_BELOW: f32 = 640.0;
 /// How often the open project is compared with the server in the background.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 
@@ -122,6 +124,8 @@ pub struct Browser {
     /// Files open in the host instead of an outside program: see [`Browser::take_opened`].
     open_in_host: bool,
     opened: Vec<PathBuf>,
+    /// One column instead of three, in a narrow place.
+    compact: bool,
     /// Versions on the server that could not be taken over automatically.
     incoming: u32,
     /// Why the last background check failed, if it did.
@@ -189,6 +193,7 @@ impl Browser {
             was_focused: true,
             open_in_host: false,
             opened: Vec::new(),
+            compact: false,
             incoming: 0,
             check_error: None,
             last_check: None,
@@ -1143,6 +1148,19 @@ impl Browser {
         std::mem::take(&mut self.opened)
     }
 
+    /// Remembers whether the host shows the browser's panel, in the
+    /// browser's own settings file.
+    pub fn set_host_panel_open(&mut self, open: bool) {
+        if self.config.host_panel_open == open {
+            return;
+        }
+        self.config.host_panel_open = open;
+        self.settings.host_panel_open = open;
+        if let Err(error) = self.config.save() {
+            self.fail(error);
+        }
+    }
+
     /// The project folder the browser has open, if any.
     pub fn project_folder(&self) -> Option<PathBuf> {
         self.repo().map(|repo| repo.path)
@@ -1182,16 +1200,71 @@ impl Browser {
             self.add_files(&ctx, dropped);
         }
 
-        egui::Panel::top("partshelf-top").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.top_bar(ui);
-            ui.add_space(4.0);
-        });
-        egui::Panel::bottom("partshelf-status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("partshelf-projects").default_size(210.0).min_size(170.0).show(ui, |ui| self.project_list(ui));
-        egui::Panel::right("partshelf-details").default_size(300.0).min_size(280.0).show(ui, |ui| self.details(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.browser(ui));
+        // A narrow place, such as a side column of a host, gets one column:
+        // the project as a menu at the top, the details under the files.
+        self.compact = ui.available_width() < COMPACT_BELOW;
+        if self.compact {
+            egui::Panel::top("partshelf-compact-top").show(ui, |ui| {
+                ui.add_space(2.0);
+                self.compact_bar(ui);
+                ui.add_space(2.0);
+            });
+            egui::Panel::bottom("partshelf-compact-status").show(ui, |ui| self.status_bar(ui));
+            if self.selected.is_some() || self.picked.len() > 1 {
+                egui::Panel::bottom("partshelf-compact-details")
+                    .resizable(true)
+                    .default_size(260.0)
+                    .min_size(120.0)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("partshelf-details-scroll").show(ui, |ui| self.details(ui));
+                    });
+            }
+            egui::CentralPanel::default().show(ui, |ui| self.browser(ui));
+        } else {
+            egui::Panel::top("partshelf-top").show(ui, |ui| {
+                ui.add_space(4.0);
+                self.top_bar(ui);
+                ui.add_space(4.0);
+            });
+            egui::Panel::bottom("partshelf-status").show(ui, |ui| self.status_bar(ui));
+            egui::Panel::left("partshelf-projects").default_size(210.0).min_size(170.0).show(ui, |ui| self.project_list(ui));
+            egui::Panel::right("partshelf-details").default_size(300.0).min_size(280.0).show(ui, |ui| self.details(ui));
+            egui::CentralPanel::default().show(ui, |ui| self.browser(ui));
+        }
         self.windows(&ctx);
+    }
+
+    /// The top of the one-column layout: the project as a menu, Sync and Settings.
+    fn compact_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal_wrapped(|ui| {
+            let title = self.project.clone().unwrap_or_else(|| "Projects".to_string());
+            ui.menu_button(RichText::new(title).strong(), |ui| {
+                ui.set_min_width(220.0);
+                self.project_list(ui);
+            });
+            if ui.add_enabled(self.project.is_some(), egui::Button::new("Sync")).clicked() {
+                self.sync(&ctx);
+            }
+            if ui.button("Settings").clicked() {
+                self.settings = self.config.clone();
+                self.settings_open = true;
+            }
+            if self.busy > 0 {
+                ui.spinner();
+            }
+        });
+        if self.incoming > 0 {
+            ui.label(
+                RichText::new(format!("{} new version(s) on the server", self.incoming)).color(Color32::from_rgb(90, 160, 235)),
+            );
+        }
+        if let Some(unsent) = self.unsent.filter(|n| *n > 0) {
+            ui.label(RichText::new(format!("{unsent} version(s) not sent yet")).color(Color32::from_rgb(230, 160, 60)));
+        }
+        if let Some(error) = &self.check_error {
+            ui.weak("server not reachable").on_hover_text(error.as_str());
+        }
     }
 
     // ----- drawing ---------------------------------------------------------
@@ -1244,13 +1317,20 @@ impl Browser {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if let Some(error) = &self.tools_error {
-                ui.colored_label(Color32::from_rgb(235, 100, 100), error);
+            let red = Color32::from_rgb(235, 100, 100);
+            let (text, color) = if let Some(error) = &self.tools_error {
+                (error.clone(), Some(red))
             } else if self.status_is_error {
-                ui.colored_label(Color32::from_rgb(235, 100, 100), &self.status);
+                (self.status.clone(), Some(red))
             } else {
-                ui.label(&self.status);
-            }
+                (self.status.clone(), None)
+            };
+            let text = match color {
+                Some(color) => RichText::new(&text).color(color),
+                None => RichText::new(&text),
+            };
+            // A long message is cut to the width; the whole of it shows on hover.
+            ui.add(egui::Label::new(text).truncate());
         });
     }
 
@@ -1266,12 +1346,18 @@ impl Browser {
             });
         });
         ui.separator();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let scroll = if self.compact {
+            egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(360.0)
+        } else {
+            egui::ScrollArea::vertical().auto_shrink([false, false])
+        };
+        scroll.show(ui, |ui| {
             let mut open = None;
             for name in &self.local {
                 let current = self.project.as_deref() == Some(name.as_str());
                 if ui.selectable_label(current, name).clicked() {
                     open = Some(name.clone());
+                    ui.close();
                 }
             }
             if let Some(name) = open {
@@ -1345,7 +1431,8 @@ impl Browser {
         ui.add_space(4.0);
         if let Some(texture) = self.thumb_of(&entry) {
             let size = texture.size_vec2();
-            let scale = (ui.available_width() / size.x).min(220.0 / size.y);
+            let tallest = if self.compact { 120.0 } else { 220.0 };
+            let scale = (ui.available_width() / size.x).min(tallest / size.y);
             ui.add(egui::Image::new((texture.id(), size * scale)));
             ui.add_space(4.0);
         }
@@ -1511,7 +1598,11 @@ impl Browser {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            self.folder_menu(ui, &ctx);
+            if self.compact {
+                ui.menu_button("Add…", |ui| self.folder_menu(ui, &ctx));
+            } else {
+                self.folder_menu(ui, &ctx);
+            }
             if !self.changes.is_empty() {
                 ui.separator();
                 ui.add(
@@ -1525,11 +1616,11 @@ impl Browser {
                 }
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text("Search this project")
-                    .desired_width(220.0),
+                    .desired_width(if self.compact { 150.0 } else { 220.0 }),
             );
             if search.changed() {
                 self.reload(&ctx);
@@ -1551,7 +1642,8 @@ impl Browser {
             if ui.small_button(arrow).clicked() {
                 self.sort_descending = !self.sort_descending;
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let compact = self.compact;
+            let mut toggle = |ui: &mut egui::Ui| {
                 let mut list = self.config.list_view;
                 ui.selectable_value(&mut list, true, "List");
                 ui.selectable_value(&mut list, false, "Tiles");
@@ -1562,7 +1654,13 @@ impl Browser {
                         self.fail(error);
                     }
                 }
-            });
+            };
+            if compact {
+                ui.separator();
+                toggle(ui);
+            } else {
+                ui.with_layout(Layout::right_to_left(Align::Center), toggle);
+            }
         });
         ui.separator();
 
@@ -2101,8 +2199,14 @@ fn columns(rect: egui::Rect, with_folder: bool) -> Columns {
     };
     let right = rect.right() - 8.0;
     let size = column(right - 80.0, 80.0);
-    let by = column(size.left() - 130.0, 124.0);
-    let modified = column(by.left() - 130.0, 124.0);
+    // A narrow list keeps name, versions and size only.
+    let narrow = rect.width() < 560.0;
+    let (by, modified) = if narrow {
+        (column(size.left(), 0.0), column(size.left(), 0.0))
+    } else {
+        let by = column(size.left() - 130.0, 124.0);
+        (by, column(by.left() - 130.0, 124.0))
+    };
     let versions = column(modified.left() - 70.0, 64.0);
     let icon = column(rect.left() + 8.0, 28.0);
     let name_left = icon.right() + 10.0;

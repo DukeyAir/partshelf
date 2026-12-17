@@ -36,6 +36,8 @@ pub struct Config {
     pub lfs_extensions: Vec<String>,
     /// Show the files as a list with columns instead of tiles.
     pub list_view: bool,
+    /// Whether the Partshelf panel of a host program (SolidCraft) is open.
+    pub host_panel_open: bool,
 }
 
 impl Default for Config {
@@ -56,6 +58,7 @@ impl Default for Config {
             author_email: String::new(),
             lfs_extensions: DEFAULT_LFS_EXTENSIONS.iter().map(|e| e.to_string()).collect(),
             list_view: false,
+            host_panel_open: true,
         }
     }
 }

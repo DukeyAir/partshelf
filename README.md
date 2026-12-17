@@ -134,6 +134,10 @@ for file in browser.take_opened() {
 }
 ```
 
+To try it in a side column: `cargo run --example side_panel`. Narrower than
+640 points, the browser shows one column: the project as a menu at the top,
+the details under the files.
+
 ## Tests
 
 ```sh
