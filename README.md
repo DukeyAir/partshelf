@@ -27,6 +27,8 @@ Status: prototype.
 - **Add files and folders**: with the buttons or by dropping them on the window.
 - **Tiles or list**: tiles with previews, or a list with columns (versions,
   modified, by, size). Sort by name, date, size or versions.
+- **Versions at a click**: click a file's version number, on its tile or in
+  the list, to see its versions; open an older one read-only or restore it.
 - **Search** the whole project by name.
 - **Select several** items with Ctrl+click and Shift+click.
 - **Right-click** a tile or row for its commands, free space for the folder's.

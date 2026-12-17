@@ -124,6 +124,8 @@ pub struct Browser {
     locks: HashMap<String, Lock>,
     /// Asking before ending someone else's check-out.
     confirm_force_unlock: Option<Lock>,
+    /// The version list opened from a version badge: the file and where.
+    version_menu: Option<(String, egui::Pos2)>,
     /// Clean up window: bytes of downloaded large files and of read-only
     /// copies of old versions, measured when it opened.
     cleanup: Option<(u64, u64)>,
@@ -200,6 +202,7 @@ impl Browser {
             locks: HashMap::new(),
             confirm_force_unlock: None,
             cleanup: None,
+            version_menu: None,
             versions_for: String::new(),
             versions: Vec::new(),
             comment: String::new(),
@@ -1188,6 +1191,89 @@ impl Browser {
         });
     }
 
+    /// Makes a version badge clickable: it selects the file and lists its versions.
+    fn version_button(&mut self, ui: &mut egui::Ui, entry: &Entry, area: egui::Rect) {
+        let id = ui.scope_id().with(("versions", &entry.path));
+        let response = ui.interact(area, id, Sense::click()).on_hover_text("Versions");
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if response.clicked() {
+            let ctx = ui.ctx().clone();
+            self.select(&ctx, &entry.path);
+            self.version_menu = Some((entry.path.clone(), area.left_bottom() + Vec2::new(0.0, 4.0)));
+        }
+    }
+
+    /// The version list under a badge, Fusion style: open an older version
+    /// read-only, or make it the current one.
+    fn version_menu(&mut self, ctx: &egui::Context) {
+        let Some((path, at)) = self.version_menu.clone() else { return };
+        let mut chosen: Option<(Version, bool)> = None;
+        let area = egui::Area::new(egui::Id::NULL.with("partshelf-version-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.strong(path.rsplit('/').next().unwrap_or(&path));
+                    ui.separator();
+                    if self.versions_for != path {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.weak("Loading versions…");
+                        });
+                        return;
+                    }
+                    // The newest ones; the details on the right list them all.
+                    const SHOWN: usize = 10;
+                    {
+                        for (index, version) in self.versions.iter().take(SHOWN).enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("v{}", version.number)).strong());
+                                ui.vertical(|ui| {
+                                    ui.label(&version.comment);
+                                    ui.weak(format!("{} · {}", version.date, version.author));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if index == 0 {
+                                        ui.weak("current");
+                                    } else {
+                                        if ui.small_button("Restore").on_hover_text("Make this version the current one, as a new version on top").clicked() {
+                                            chosen = Some((version.clone(), true));
+                                        }
+                                        if ui.small_button("Open").on_hover_text("Open a read-only copy of this version").clicked() {
+                                            chosen = Some((version.clone(), false));
+                                        }
+                                    }
+                                });
+                            });
+                            ui.separator();
+                        }
+                    }
+                    if self.versions.len() > SHOWN {
+                        ui.weak(format!("{} older versions: see the details on the right", self.versions.len() - SHOWN));
+                    }
+                });
+            });
+        if let Some((version, restore)) = chosen {
+            self.version_menu = None;
+            if restore {
+                self.restore_version(ctx, &version, path);
+            } else {
+                self.open_version(ctx, &version);
+            }
+            return;
+        }
+        // A click elsewhere, or Escape, closes it.
+        let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
+            && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pos| !area.response.rect.contains(pos));
+        if clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.version_menu = None;
+        }
+    }
+
     fn load_deleted(&mut self, ctx: &egui::Context) {
         let project = self.project.clone().unwrap_or_default();
         self.deleted = None;
@@ -1959,6 +2045,10 @@ impl Browser {
                     let lock = self.lock_state(&entry.path);
                     let response = row(ui, entry, picked, &info, self.change_of(entry), thumb.as_ref(), searching, lock);
                     self.handle_item(&ctx, entry, &response, &shown);
+                    if info.versions > 1 && !entry.is_dir {
+                        let column = columns(response.rect, searching).versions;
+                        self.version_button(ui, entry, column);
+                    }
                 }
             });
         } else {
@@ -1973,6 +2063,11 @@ impl Browser {
                         let response = tile(ui, entry, picked, versions, self.change_of(entry), thumb.as_ref(), lock);
                         let response = if searching { response.on_hover_text(&entry.path) } else { response };
                         self.handle_item(&ctx, entry, &response, &shown);
+                        if versions > 1
+                            && let Some(badge) = version_badge(response.rect, versions, entry)
+                        {
+                            self.version_button(ui, entry, badge);
+                        }
                     }
                 });
             });
@@ -1980,6 +2075,7 @@ impl Browser {
     }
 
     fn windows(&mut self, ctx: &egui::Context) {
+        self.version_menu(ctx);
         if self.settings_open {
             let mut open = true;
             let mut apply = false;
@@ -2458,12 +2554,12 @@ fn tile(
         painter.circle_filled(center, 11.0, Color32::from_black_alpha(160));
         paint_padlock(&painter, center, lock_color(mine));
     }
-    // Version badge, top right.
-    if versions > 0 && !entry.is_dir {
+    // Version badge, top right: clicking it lists the versions.
+    if let Some(badge) = version_badge(rect, versions, entry) {
+        let hovered = ui.rect_contains_pointer(badge);
+        let fill = if hovered { visuals.selection.bg_fill } else { Color32::from_black_alpha(150) };
+        painter.rect_filled(badge, CornerRadius::same(9), fill);
         let text = format!("v{versions}");
-        let width = 14.0 + 7.0 * text.len() as f32;
-        let badge = egui::Rect::from_min_size(preview.right_top() + Vec2::new(-width - 4.0, 4.0), Vec2::new(width, 18.0));
-        painter.rect_filled(badge, CornerRadius::same(9), Color32::from_black_alpha(150));
         painter.text(badge.center(), Align2::CENTER_CENTER, text, FontId::proportional(12.0), Color32::WHITE);
     }
 
@@ -2506,6 +2602,16 @@ fn tile(
         (None, _) => "",
     };
     response.on_hover_text(format!("{}{state}", entry.name))
+}
+
+/// Where a tile's version badge lies, if it has one.
+fn version_badge(tile: egui::Rect, versions: u32, entry: &Entry) -> Option<egui::Rect> {
+    if versions == 0 || entry.is_dir {
+        return None;
+    }
+    let preview = egui::Rect::from_min_size(tile.min + Vec2::new(12.0, 12.0), Vec2::new(TILE.x - 24.0, 96.0));
+    let width = 21.0 + 7.0 * versions.to_string().len() as f32;
+    Some(egui::Rect::from_min_size(preview.right_top() + Vec2::new(-width - 4.0, 4.0), Vec2::new(width, 18.0)))
 }
 
 /// Where the columns of the list view lie inside a row.
