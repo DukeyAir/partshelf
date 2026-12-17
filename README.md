@@ -1,0 +1,142 @@
+# Partshelf
+
+A project and file browser for CAD data, in the spirit of the Fusion 360 data
+panel. Projects are ordinary Git repositories on a Forgejo (or Gitea) server;
+STEP, STL, 3MF and other large files are stored as whole versions through
+Git LFS.
+
+![Screenshot](docs/screenshot.png)
+
+Status: prototype.
+
+## What it does
+
+- **Projects**: lists the projects on this computer and those on the server,
+  creates new ones, and fetches existing ones with **Get**.
+- **Folders and tiles**: each file shows its kind, size, version count (`v4`)
+  and whether it is new (green dot) or changed (orange dot).
+- **Versions**: **Save version** records the selected file with an optional
+  comment and sends it to the server. **Save all changes** does the same for
+  everything that changed.
+- **History**: the right-hand panel lists every version of a file. **Open**
+  writes a read-only copy of an old version and opens it; **Restore** makes an
+  old version the current one again, as a new version on top.
+- **Large files stay on the server**: fetching a project downloads only small
+  pointers. A file's content is downloaded when you open it, or with
+  **Download**.
+- **Add files and folders**: with the buttons or by dropping them on the window.
+- **Tiles or list**: tiles with previews, or a list with columns (versions,
+  modified, by, size). Sort by name, date, size or versions.
+- **Search** the whole project by name.
+- **Select several** items with Ctrl+click and Shift+click.
+- **Right-click** a tile or row for its commands, free space for the folder's.
+- **Rename, move, copy and paste, delete**: moving also by dragging items onto
+  a folder or onto the path at the top. Deleted files can be brought back
+  under **Deleted files**.
+- **Upload new version**: a file from elsewhere becomes the next version.
+- **Properties** of the selected file on the right: type, location, size,
+  versions, who changed and created it when.
+- **Background sync**: the open project is compared with the server every
+  minute.
+- Works without a server too; projects then live on this computer only.
+
+## Requirements
+
+- [Git](https://git-scm.com) and [Git LFS](https://git-lfs.com) on the `PATH`
+- [Rust](https://rustup.rs) 1.85 or newer to build
+
+## Build and run
+
+```sh
+cargo run --release
+```
+
+On Linux the file dialogs use the desktop portal (`xdg-desktop-portal`).
+
+## Setup
+
+Open **Settings** and fill in:
+
+| Field | Meaning |
+|---|---|
+| Server address | For example `https://git.example.org` |
+| Owner | User or organisation that owns the projects. Empty: you |
+| API token | A Forgejo access token with the `repository` and `user` scopes, both read and write (creating a repository needs `user` write). Alternatively set the `PARTSHELF_TOKEN` environment variable |
+| Transfer | HTTPS with the token (default) or SSH with your own key |
+| Projects folder | Where the local copies live |
+| CAD program | Opens `.sc`, `.scprt`, `.scasm`, `.step`, `.stp`. Empty: the system's default program |
+| SolidCraft CLI | `solidcraft-cli`, which draws the previews of STL, STEP, OBJ and glTF files. Empty: `solidcraft-cli` on the `PATH` |
+| Author name / e-mail | Written into versions. Empty: Git's own settings |
+
+The settings are stored in `config.toml` in the user's configuration folder
+(`~/.config/partshelf` on Linux), readable by the owner only. Set
+`PARTSHELF_HOME` to use another folder.
+
+### Which repositories are projects
+
+A repository is listed as a project when it carries the topic `partshelf`.
+Projects created here get the topic automatically. To list an existing
+repository, add the topic on its page on the server.
+
+### Which files go through LFS
+
+New projects get a `.gitattributes` file that sends these extensions through
+LFS, in any letter case: `stl`, `3mf`, `step`, `stp`, `iges`, `igs`, `obj`,
+`glb`, `pdf`, `zip`. Change `lfs_extensions` in `config.toml` for new projects,
+or edit `.gitattributes` in an existing one. Everything else, such as native
+`.sc` designs, is stored as normal Git content.
+
+## How it maps to Git
+
+| In the window | In Git |
+|---|---|
+| Project | Repository with the topic `partshelf` |
+| Save version | `git add` + `git commit` + `git push` |
+| Version badge | Number of commits that changed the file, renames followed |
+| On server | The file is an LFS pointer (`git lfs install --local --skip-smudge`) |
+| Download / open | `git lfs pull --include <file>` |
+| Open old version | `git cat-file` + `git lfs smudge` into the cache folder |
+| Restore | Old content written back and committed as a new version |
+| Rename / Move | `git mv` + `git commit` of the move only; the history follows the file |
+| Add folder | The folder copied in, hidden files left out, empty folders kept with `.gitkeep` |
+| Copy / Paste | A new file with its own history; a file that is only on the server is copied as a pointer |
+| Upload new version | The chosen file copied over the project file and committed |
+| Search | The project folder walked by name |
+| Deleted files | `git log --diff-filter=D`; bringing one back writes its content from the version before the delete and commits it |
+| Sync | `git fetch` + fast-forward + `git push` |
+| Preview | `cache/thumbnail.png` of a `.sc`, `Metadata/*.png` of a 3MF, otherwise `solidcraft-cli snapshot`; only for downloaded files |
+| Background check | Every 60 s: `git fetch`; new versions are fast-forwarded when the folder has no unsaved changes, otherwise only shown; unsent versions are pushed |
+
+Because the projects are plain repositories, any other Git client keeps working
+on them.
+
+## Layout
+
+| File | Content |
+|---|---|
+| `src/main.rs` | The egui window |
+| `src/git.rs` | The Git and LFS layer (runs the `git` program) |
+| `src/forgejo.rs` | Forgejo API client: sign-in, list and create projects |
+| `src/config.rs` | Settings |
+| `src/thumbs.rs` | Preview pictures: embedded in `.sc` and 3MF files, or drawn by `solidcraft-cli snapshot`, cached |
+| `tests/git_flow.rs` | End-to-end test of the Git layer against a local LFS remote |
+
+## Tests
+
+```sh
+cargo test
+```
+
+## Not in the prototype yet
+
+- File locks (`git lfs lock`) as check-out
+- Merging when two computers changed the same project at once (the sync
+  stops and says so)
+- Removing old versions to free space
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option, the same as SolidCraft.
+Unless you explicitly state otherwise, any contribution you submit for
+inclusion shall be dual licensed as above, without any additional terms.
