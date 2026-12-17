@@ -132,6 +132,16 @@ on them.
 Partshelf uses the same egui version as SolidCraft (0.37), so the widget can be
 drawn in one of SolidCraft's panels as well.
 
+## In SolidCraft
+
+A [SolidCraft fork](https://github.com/DukeyAir/solidcraft/tree/partshelf)
+shows the browser as a panel next to the design, and as **Projects** on the
+start page. Designs opened there open in SolidCraft.
+
+![Partshelf as a panel in SolidCraft](docs/solidcraft-panel.png)
+
+![Partshelf on SolidCraft's start page](docs/solidcraft-start.png)
+
 ## Using the browser in another egui program
 
 ```rust
