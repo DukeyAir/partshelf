@@ -1,0 +1,14 @@
+[package]
+name = "partshelf-egui"
+description = "The Partshelf browser as an egui widget, for the standalone app and for hosts such as SolidCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+egui.workspace = true
+open.workspace = true
+partshelf-core.workspace = true
+rfd.workspace = true

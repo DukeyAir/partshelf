@@ -1,27 +1,44 @@
-[package]
-name = "partshelf"
-version = "0.2.0"
+[workspace]
+members = ["crates/partshelf-core", "crates/partshelf-egui"]
+resolver = "3"
+
+[workspace.package]
+version = "0.3.0"
 edition = "2024"
-description = "Project and file browser for CAD data, backed by Git LFS on Forgejo"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/DukeyAir/partshelf"
 
-[dependencies]
+[workspace.dependencies]
 anyhow = "1.0.105"
 base64 = "0.23.1"
 dirs = "7.0.0"
-eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
+# The same egui as SolidCraft, so the browser widget can live in its window
+# too. Follow SolidCraft when it moves to a newer egui.
+egui = { version = "0.37", default-features = false }
+eframe = { version = "0.37", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 open = "5.4.5"
 rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+tempfile = "3.27.0"
 toml = "1.2.3"
 ureq = { version = "2", features = ["json"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+partshelf-core = { path = "crates/partshelf-core", version = "0.3.0" }
+partshelf-egui = { path = "crates/partshelf-egui", version = "0.3.0" }
 
-[dev-dependencies]
-tempfile = "3.27.0"
+[package]
+name = "partshelf"
+description = "Project and file browser for CAD data, backed by Git LFS on Forgejo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+eframe = { workspace = true, features = ["clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
+partshelf-egui.workspace = true
 
 [profile.release]
 opt-level = 2

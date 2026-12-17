@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use partshelf::git::{Change, GitEnv, Incoming, Repo};
+use partshelf_core::git::{Change, GitEnv, Incoming, Repo};
 
 fn env(home: &Path) -> GitEnv {
     GitEnv::default()

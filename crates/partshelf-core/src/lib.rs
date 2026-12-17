@@ -1,8 +1,9 @@
 //! Partshelf: a project and file browser for CAD data, backed by Git + Git LFS
 //! on a Forgejo (or Gitea) server.
 //!
-//! The library holds everything that does not draw: configuration, the Git
-//! layer and the Forgejo API client. The binary (`main.rs`) is the egui front end.
+//! This crate holds everything that does not draw: configuration, the Git
+//! layer, the Forgejo API client and the preview pictures. The browser itself
+//! is the `partshelf-egui` crate.
 
 pub mod config;
 pub mod forgejo;

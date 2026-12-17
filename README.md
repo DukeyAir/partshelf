@@ -1,7 +1,7 @@
 # Partshelf
 
-A project and file browser for CAD data, in the spirit of the Fusion 360 data
-panel. Projects are ordinary Git repositories on a Forgejo (or Gitea) server;
+A project and file browser for CAD data, made for
+[SolidCraft](https://github.com/tangency-labs/solidcraft). Projects are ordinary Git repositories on a Forgejo (or Gitea) server;
 STEP, STL, 3MF and other large files are stored as whole versions through
 Git LFS.
 
@@ -112,19 +112,32 @@ on them.
 
 ## Layout
 
-| File | Content |
+| Path | Content |
 |---|---|
-| `src/main.rs` | The egui window |
-| `src/git.rs` | The Git and LFS layer (runs the `git` program) |
-| `src/forgejo.rs` | Forgejo API client: sign-in, list and create projects |
-| `src/config.rs` | Settings |
-| `src/thumbs.rs` | Preview pictures: embedded in `.sc` and 3MF files, or drawn by `solidcraft-cli snapshot`, cached |
-| `tests/git_flow.rs` | End-to-end test of the Git layer against a local LFS remote |
+| `crates/partshelf-core` | Everything without a window: settings, the Git and LFS layer (runs the `git` program), the Forgejo client, previews |
+| `crates/partshelf-egui` | The browser as an egui widget, `Browser::show(ui)` |
+| `src/main.rs` | The standalone program: the widget in a window |
+| `crates/partshelf-core/tests/git_flow.rs` | End-to-end test of the Git layer against a local LFS remote |
+
+Partshelf uses the same egui version as SolidCraft (0.37), so the widget can be
+drawn in one of SolidCraft's panels as well.
+
+## Using the browser in another egui program
+
+```rust
+let mut browser = partshelf_egui::Browser::new(ctx);
+browser.set_open_in_host(true); // designs and meshes are handed to the host
+// every frame, inside a panel:
+browser.show(ui);
+for file in browser.take_opened() {
+    // open `file` in the host
+}
+```
 
 ## Tests
 
 ```sh
-cargo test
+cargo test --workspace
 ```
 
 ## Not in the prototype yet
